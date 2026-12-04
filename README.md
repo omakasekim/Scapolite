@@ -25,7 +25,7 @@ Pending Mempool Transactions (JSON / RPC)
 |                                                           |
 | 3. Topological Wave Partitioner (Kahn's Algorithm)        |
 |    - In-degree 0 isolation for immediate multi-core dispatch|
-|    - Iterative dependency clearance (< 400 us / 1000 txs) |
+|    - Iterative dependency clearance (~270 us / 1000 txs)  |
 |    - Validates absence of cyclic dependencies             |
 +-----------------------------------------------------------+
         |
@@ -37,13 +37,13 @@ Parallel Execution Schedule (Wave 1 || Wave 2 || ... || Wave N)
 
 ## Technical Specifications
 
-| Dimension / Metric | Scapolite v0.1.0 Specification |
+| Dimension / Metric | Scapolite v0.2.0 Specification |
 | :--- | :--- |
 | **Language & Runtime** | Pure Go 1.23 (Standard Library Only) |
 | **External Dependencies** | 0 external packages (Standard Library sort, sync, crypto, encoding) |
-| **Graph Construction Latency** | 606 us / 1,000 transactions (~1.65M txs/sec) |
-| **Wave Partitioning Latency** | 394 us / 1,000 transactions (~2.53M txs/sec) |
-| **Theoretical Concurrency** | 3.12x - 7.14x speedup over sequential single-thread EVM |
+| **Graph Construction Latency** | ~1.86 ms / 1,000 transactions (`BenchmarkBuildGraph_1000Tx`, Apple M4) |
+| **Wave Partitioning Latency** | ~266 us / 1,000 transactions (`BenchmarkComputeParallelWaves_1000Tx`, Apple M4) |
+| **Theoretical Concurrency** | 3.09x - 7.92x gas-weighted speedup over sequential EVM (`scapolite -bench 100,1000,5000`, 8 workers) |
 | **Cycle Detection** | Complete validation via iterative in-degree topological reduction |
 | **State Contention Types** | Nonce sequences, SLOAD/SSTORE Read-After-Write, Write-After-Write |
 
@@ -56,13 +56,13 @@ Scapolite provides two explicit scheduling procedures balancing scheduling laten
 ### Procedure 1: Coarse-Grained Address Contention (`--mode=fast`)
 - **Execution**: `scapolite -mode=fast -f mempool.json`
 - **Behavior**: Treats entire contract addresses and recipient accounts as single locks. If two transactions interact with the same smart contract, they are scheduled in sequential waves.
-- **Latency**: Under 26 microseconds per 25-transaction block.
+- **Latency**: About 90 microseconds for the 25-transaction demo batch on Apple M4 (`scapolite -mode=fast`, graph build plus wave partitioning).
 - **Target Environments**: Low-complexity ERC-20 transfers and high-throughput L2 sequencers prioritizing minimal scheduling overhead.
 
 ### Procedure 2: Fine-Grained Storage Slot Scheduling (`--mode=deep`)
 - **Execution**: `scapolite -mode=deep -f mempool.json`
 - **Behavior**: Tracks explicit 32-byte storage slots (`SSTORE` writes and `SLOAD` reads). Multiple transactions calling the same contract (e.g., Uniswap pool swaps touching distinct tick ranges or disjoint user balances) execute concurrently within the same parallel wave.
-- **Speedup**: Unlocks up to 7.1x speedup over sequential block execution.
+- **Speedup**: 6.94x gas-weighted speedup at 1,000 synthetic transactions and 7.92x at 5,000 (`scapolite -bench 1000,5000`, 8 workers).
 - **Target Environments**: MEV block building, high-contention DeFi execution engines, and multi-core validator nodes.
 
 ---
@@ -79,26 +79,33 @@ go build -v -o bin/scapolite ./cmd/scapolite
 ./bin/scapolite -mode=deep
 ```
 
-Output:
+Output (abridged; timings vary by machine):
 ```
-Scapolite v0.1.0 - EVM Dependency DAG Scheduler [deep mode]
-Scheduled 25 transactions into 8 parallel waves in 34µs
+Scapolite v0.2.0 - EVM Dependency DAG Scheduler [deep mode]
+Scheduled 25 transactions (2079665 gas) into 9 parallel waves in 157µs
 --------------------------------------------------------------------------------
-Max Concurrency:      5 concurrent tx/wave
-Theoretical Speedup:  3.12x over sequential EVM
-State Contention:     3 slot conflicts detected
-Nonce Dependencies:   20 sender ordering edges
+Max Concurrency:      7 concurrent tx/wave
+Theoretical Speedup:  2.78x (tx-count) | 2.00x (gas-weighted critical path)
+Wave Gas Efficiency:  1.82x wave-barrier speedup | 26.0% peak-width efficiency
+Worker Simulation:    8 cores -> 1.82x wave-barrier (22.7% util) | 2.00x work-stealing (25.0% util)
+Dependencies:         36 total (14 storage, 15 nonce, 7 balance)
+Critical Path:        9 hops | 1039045 gas (8 txs on gas-critical chain)
 --------------------------------------------------------------------------------
 
 Parallel Execution Waves:
-  Wave  1 ( 4 txs): 0x3eea4b5f.., 0xa8b73123.., 0xdad81ec2.., 0xbab1bbdc..
-  Wave  2 ( 4 txs): 0xd9faebac.., 0x0873fc2d.., 0x21ed351b.., 0x9cc5e845..
-  Wave  3 ( 5 txs): 0x27995156.., 0xd6643390.., 0x850eeb0a.., 0x49c29568.., 0xa0f6b140..
-  Wave  4 ( 4 txs): 0xc1b455d5.., 0x2bce7c3e.., 0x2bd352c4.., 0x46d82678..
-  Wave  5 ( 3 txs): 0xddb86e2b.., 0xcb7bf958.., 0xbce6070d..
-  Wave  6 ( 3 txs): 0x31abc41b.., 0x97c8fc56.., 0x492092e8..
-  Wave  7 ( 1 txs): 0x147a2d8d..
-  Wave  8 ( 1 txs): 0xcb71241b..
+  Wave  1 ( 7 txs,  617948 gas, imbal 1.87x): 0x744c3362.., 0xb6dedc89.., 0x5c696080.., 0xa0edaf25.., 0x109597c0.., 0x1d7fbd30.., 0xe28c7720..
+  Wave  2 ( 2 txs,  242982 gas, imbal 1.48x): 0x20272534.., 0xa0f868bb..
+  Wave  3 ( 3 txs,  283210 gas, imbal 1.64x): 0xb0c91b98.., 0xa7a76935.., 0x303b2795..
+  ...
+... and 1 more waves
+
+Top Contention Hotspots (5):
+  0x7a250d5630b4cf539739df2c5dacb4c659f2488d:amm:reserve_or_tick (edges=4, writes=5, reads=5, txs=5)
+  ...
+
+MEV & Frontrunning Alerts Detected (9):
+  [HIGH] SANDWICH_ATTACK: Sandwich attack detected on 0x7a250d5630b4cf539739df2c5dacb4c659f2488d:amm:reserve_or_tick: ...
+  ...
 ```
 
 ### 3. Generate Benchmark Mempool & Export
@@ -111,14 +118,18 @@ Parallel Execution Waves:
 
 ## Benchmarks
 
-Microbenchmarks measured on Apple M4 (macOS Sonoma, Go 1.23):
+Microbenchmarks measured on Apple M4 (`go test -bench . -run xxx ./pkg/dag/`, v0.2.0):
 
 ```
 goos: darwin
 goarch: arm64
 pkg: github.com/omakasekim/Scapolite/pkg/dag
-BenchmarkBuildGraph_1000Tx-10                 1676        606252 ns/op      768492 B/op      6932 allocs/op
-BenchmarkComputeParallelWaves_1000Tx-10       3080        394235 ns/op       79544 B/op       185 allocs/op
+cpu: Apple M4
+BenchmarkDAGConstruction-10                	     624	   1789663 ns/op	 2348554 B/op	   22739 allocs/op
+BenchmarkWavePartitioning-10               	   10000	    112636 ns/op	   53632 B/op	     203 allocs/op
+BenchmarkWorkerSimulation_500Tx-10         	     939	   1287886 ns/op	  139304 B/op	     264 allocs/op
+BenchmarkBuildGraph_1000Tx-10              	     673	   1856828 ns/op	 2057287 B/op	   17329 allocs/op
+BenchmarkComputeParallelWaves_1000Tx-10    	    4485	    266469 ns/op	   88168 B/op	     267 allocs/op
 ```
 
 ---
