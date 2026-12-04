@@ -25,19 +25,22 @@ func IngestMempoolJSON(r io.Reader) ([]*Transaction, error) {
 }
 
 // rawEVMTransaction accepts both Ethereum/EIP-2930 camelCase JSON and Scapolite snake_case JSON.
+// Integer quantities may be JSON numbers, decimal strings, or Ethereum JSON-RPC 0x-hex strings.
 type rawEVMTransaction struct {
 	Hash             string                     `json:"hash"`
 	From             string                     `json:"from"`
 	To               string                     `json:"to"`
-	Nonce            uint64                     `json:"nonce"`
+	Nonce            json.RawMessage            `json:"nonce"`
 	Value            json.RawMessage            `json:"value,omitempty"`
 	GasPrice         json.RawMessage            `json:"gasPrice,omitempty"`
 	GasPriceSnake    json.RawMessage            `json:"gas_price,omitempty"`
 	MaxPriority      json.RawMessage            `json:"maxPriorityFeePerGas,omitempty"`
 	MaxPrioritySnake json.RawMessage            `json:"max_priority_fee_per_gas,omitempty"`
-	GasLimit         uint64                     `json:"gasLimit,omitempty"`
-	GasLimitSnake    uint64                     `json:"gas_limit,omitempty"`
+	GasLimit         json.RawMessage            `json:"gasLimit,omitempty"`
+	GasLimitSnake    json.RawMessage            `json:"gas_limit,omitempty"`
+	GasRPC           json.RawMessage            `json:"gas,omitempty"`
 	Data             json.RawMessage            `json:"data,omitempty"`
+	Input            json.RawMessage            `json:"input,omitempty"`
 	AccessList       []evm.AccessTuple          `json:"accessList,omitempty"`
 	AccessListSnake  []evm.AccessTuple          `json:"access_list,omitempty"`
 	ReadSlots        map[string][]string        `json:"read_slots,omitempty"`
@@ -56,7 +59,12 @@ func IngestEVMMempoolJSON(r io.Reader) ([]*evm.Transaction, error) {
 
 	txs := make([]*evm.Transaction, 0, len(rawList))
 	for i, raw := range rawList {
-		val, err := parseBigIntFlex(raw.Value)
+		nonce, err := parseUint64Flex(raw.Nonce)
+		if err != nil {
+			return nil, fmt.Errorf("tx[%d] invalid nonce: %w", i, err)
+		}
+
+		val, err := parseNonNegativeBigIntFlex(raw.Value)
 		if err != nil {
 			return nil, fmt.Errorf("tx[%d] invalid value: %w", i, err)
 		}
@@ -65,7 +73,7 @@ func IngestEVMMempoolJSON(r io.Reader) ([]*evm.Transaction, error) {
 		if len(gpRaw) == 0 {
 			gpRaw = raw.GasPriceSnake
 		}
-		gp, err := parseBigIntFlex(gpRaw)
+		gp, err := parseNonNegativeBigIntFlex(gpRaw)
 		if err != nil {
 			return nil, fmt.Errorf("tx[%d] invalid gasPrice: %w", i, err)
 		}
@@ -74,17 +82,27 @@ func IngestEVMMempoolJSON(r io.Reader) ([]*evm.Transaction, error) {
 		if len(mpRaw) == 0 {
 			mpRaw = raw.MaxPrioritySnake
 		}
-		mp, err := parseBigIntFlex(mpRaw)
+		mp, err := parseNonNegativeBigIntFlex(mpRaw)
 		if err != nil {
 			return nil, fmt.Errorf("tx[%d] invalid maxPriorityFeePerGas: %w", i, err)
 		}
 
-		gasLimit := raw.GasLimit
-		if gasLimit == 0 {
-			gasLimit = raw.GasLimitSnake
+		var gasLimit uint64
+		for _, gasRaw := range []json.RawMessage{raw.GasLimit, raw.GasLimitSnake, raw.GasRPC} {
+			g, err := parseUint64Flex(gasRaw)
+			if err != nil {
+				return nil, fmt.Errorf("tx[%d] invalid gas limit: %w", i, err)
+			}
+			if gasLimit == 0 {
+				gasLimit = g
+			}
 		}
 
-		dataBytes, err := parseHexBytesFlex(raw.Data)
+		dataRaw := raw.Data
+		if len(dataRaw) == 0 {
+			dataRaw = raw.Input
+		}
+		dataBytes, err := parseHexBytesFlex(dataRaw)
 		if err != nil {
 			return nil, fmt.Errorf("tx[%d] invalid data: %w", i, err)
 		}
@@ -112,7 +130,7 @@ func IngestEVMMempoolJSON(r io.Reader) ([]*evm.Transaction, error) {
 			Hash:         raw.Hash,
 			From:         raw.From,
 			To:           raw.To,
-			Nonce:        raw.Nonce,
+			Nonce:        nonce,
 			Value:        val,
 			GasPrice:     gp,
 			MaxPriority:  mp,
@@ -445,6 +463,41 @@ func parseBigIntFlex(raw json.RawMessage) (*big.Int, error) {
 		return nil, fmt.Errorf("cannot parse integer %q", string(raw))
 	}
 	return val, nil
+}
+
+// parseNonNegativeBigIntFlex parses an integer quantity that may not be negative (wei amounts, fees).
+func parseNonNegativeBigIntFlex(raw json.RawMessage) (*big.Int, error) {
+	v, err := parseBigIntFlex(raw)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil && v.Sign() < 0 {
+		return nil, fmt.Errorf("negative quantity %s", v.String())
+	}
+	return v, nil
+}
+
+// parseUint64Flex parses a JSON number, decimal string, or 0x-hex string into a uint64,
+// rejecting negative, fractional, and out-of-range values. Absent or null input yields 0.
+func parseUint64Flex(raw json.RawMessage) (uint64, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, nil
+	}
+	if trimmed[0] != '"' && strings.ContainsAny(trimmed, ".eE") {
+		return 0, fmt.Errorf("quantity %s is not an integer", trimmed)
+	}
+	v, err := parseBigIntFlex(raw)
+	if err != nil {
+		return 0, err
+	}
+	if v == nil {
+		return 0, nil
+	}
+	if v.Sign() < 0 || !v.IsUint64() {
+		return 0, fmt.Errorf("quantity %s out of uint64 range", v.String())
+	}
+	return v.Uint64(), nil
 }
 
 func parseHexBytesFlex(raw json.RawMessage) ([]byte, error) {
