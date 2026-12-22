@@ -77,6 +77,8 @@ go build -o bin/scapolite ./cmd/scapolite
 ```bash
 python3 .github/scripts/repo_guard.py . --strict
 go test -v -race ./...
+go test -run '^$' -fuzz FuzzWaveScheduleRespectsConflicts -fuzztime 60s ./pkg/dag
+go test -run '^$' -fuzz FuzzIngestAndSchedule -fuzztime 60s ./pkg/dag
 ```
 
 ## 0.2.0 변경 사항

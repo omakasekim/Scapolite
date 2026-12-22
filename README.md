@@ -37,7 +37,7 @@ Parallel Execution Schedule (Wave 1 || Wave 2 || ... || Wave N)
 
 ## Technical Specifications
 
-| Dimension / Metric | Scapolite v0.2.0 Specification |
+| Dimension / Metric | Scapolite v0.3.0 Specification |
 | :--- | :--- |
 | **Language & Runtime** | Pure Go 1.23 (Standard Library Only) |
 | **External Dependencies** | 0 external packages (Standard Library sort, sync, crypto, encoding) |
@@ -81,7 +81,7 @@ go build -v -o bin/scapolite ./cmd/scapolite
 
 Output (abridged; timings vary by machine):
 ```
-Scapolite v0.2.0 - EVM Dependency DAG Scheduler [deep mode]
+Scapolite v0.3.0 - EVM Dependency DAG Scheduler [deep mode]
 Scheduled 25 transactions (2079665 gas) into 9 parallel waves in 157µs
 --------------------------------------------------------------------------------
 Max Concurrency:      7 concurrent tx/wave
@@ -132,6 +132,8 @@ BenchmarkBuildGraph_1000Tx-10              	     673	   1856828 ns/op	 2057287 B
 BenchmarkComputeParallelWaves_1000Tx-10    	    4485	    266469 ns/op	   88168 B/op	     267 allocs/op
 ```
 
+Contended pools (v0.3.0, `pkg/dag/hotslot_bench_test.go`): with one slot written once and read by 4,999 later transactions, `BenchmarkBuildGraph_HotSlot5000Tx` dropped from 115 ms to 32 ms per build once duplicate-edge checks became a set lookup instead of a scan of the writer's edge list. Both runs were taken on a heavily loaded machine, so the ratio is more reliable than the absolute times.
+
 ---
 
 ## Supply-Chain & Code Quality Verification
@@ -145,6 +147,8 @@ Run verification locally:
 ```bash
 python3 .github/scripts/repo_guard.py .
 go test -v -race -cover ./...
+go test -run '^$' -fuzz FuzzWaveScheduleRespectsConflicts -fuzztime 60s ./pkg/dag
+go test -run '^$' -fuzz FuzzIngestAndSchedule -fuzztime 60s ./pkg/dag
 ```
 
 ---

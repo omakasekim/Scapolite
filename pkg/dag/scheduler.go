@@ -42,6 +42,7 @@ type Scheduler struct {
 	adj               map[string][]*Edge
 	revAdj            map[string][]*Edge
 	edges             []*Edge
+	edgeSet           map[edgeKey]struct{} // (from, to) pairs in adj, for O(1) hasEdgeLocked
 	inDegree          map[string]int
 	mode              string // "fast" or "deep"
 	initialBalances   map[string]*big.Int
@@ -51,6 +52,8 @@ type Scheduler struct {
 	lastReport        *ConflictReport
 }
 
+type edgeKey struct{ from, to string }
+
 // NewScheduler creates a transaction dependency scheduler in "fast" or "deep" mode.
 func NewScheduler(mode string) *Scheduler {
 	mode = normalizeMode(mode)
@@ -59,6 +62,7 @@ func NewScheduler(mode string) *Scheduler {
 		orderIndex:      make(map[string]int),
 		adj:             make(map[string][]*Edge),
 		revAdj:          make(map[string][]*Edge),
+		edgeSet:         make(map[edgeKey]struct{}),
 		inDegree:        make(map[string]int),
 		mode:            mode,
 		initialBalances: make(map[string]*big.Int),
@@ -163,6 +167,7 @@ func (s *Scheduler) BuildGraph() *ConflictReport {
 	s.adj = make(map[string][]*Edge, len(s.transactions))
 	s.revAdj = make(map[string][]*Edge, len(s.transactions))
 	s.edges = make([]*Edge, 0)
+	s.edgeSet = make(map[edgeKey]struct{}, len(s.transactions))
 	s.inDegree = make(map[string]int, len(s.transactions))
 	s.orderIndex = make(map[string]int, len(s.transactions))
 	s.nonceAnomalies = nil
@@ -679,16 +684,16 @@ func (s *Scheduler) addEdgeLocked(from, to string, depType DependencyType, key, 
 	s.adj[from] = append(s.adj[from], edge)
 	s.revAdj[to] = append(s.revAdj[to], edge)
 	s.edges = append(s.edges, edge)
+	if s.edgeSet == nil {
+		s.edgeSet = make(map[edgeKey]struct{})
+	}
+	s.edgeSet[edgeKey{from, to}] = struct{}{}
 	s.inDegree[to]++
 }
 
 func (s *Scheduler) hasEdgeLocked(from, to string) bool {
-	for _, e := range s.adj[from] {
-		if e.ToTx == to {
-			return true
-		}
-	}
-	return false
+	_, ok := s.edgeSet[edgeKey{from, to}]
+	return ok
 }
 
 func (s *Scheduler) recordHotspotTouchLocked(key, txHash string, isWrite bool) {

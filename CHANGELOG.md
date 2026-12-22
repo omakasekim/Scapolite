@@ -5,6 +5,16 @@ All notable changes to Scapolite will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-22
+
+### Changed
+- Duplicate-edge checks during graph construction are an O(1) set lookup instead of a scan of the source transaction's edge list. A hot slot written once and read by every later transaction made that scan quadratic: `BenchmarkBuildGraph_HotSlot5000Tx` went from 115 ms to 32 ms per build (Apple M4, heavily loaded machine; the ratio is the reliable part). Schedules and JSON reports are unchanged: `-gen` pools of 25, 300 and 2000 transactions, three seeds, both modes, compared byte for byte apart from `schedule_latency_us`.
+
+### Added
+- `FuzzWaveScheduleRespectsConflicts` checks every schedule against an independent O(n^2) oracle: two transactions sharing a sender, or a storage slot that at least one of them writes (deep mode) or a target contract (fast mode), must land in strictly ordered waves, and every transaction must be scheduled exactly once. 370,000 executions, no violation.
+- `FuzzIngestAndSchedule` runs hostile mempool JSON through ingestion, both scheduling modes, MEV detection and the dump and re-ingest round trip. 3 million executions, no panic, cycle or round-trip failure.
+- `BenchmarkBuildGraph_HotSlot5000Tx` and `BenchmarkBuildGraph_HotRecipient5000Tx` for contended pools.
+
 ## [0.2.0] - 2026-11-20
 
 ### Added
