@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/omakasekim/Scapolite/pkg/dag"
 	"github.com/omakasekim/Scapolite/pkg/evm"
@@ -87,6 +89,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "Unexpected argument %q (use -f to name the input file)\n", fs.Arg(0))
 		return 2
 	}
 
@@ -102,6 +111,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *workers < 1 {
 		fmt.Fprintf(stderr, "Invalid workers %d: must be >= 1\n", *workers)
+		return 2
+	}
+
+	if *genCount < 0 {
+		fmt.Fprintf(stderr, "Invalid gen count %d: must be > 0\n", *genCount)
+		return 2
+	}
+	if *genCount > 0 && *filePath != "" {
+		fmt.Fprintf(stderr, "Use either -gen or -f, not both\n")
 		return 2
 	}
 
@@ -139,6 +157,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		txs = dag.GenerateSyntheticEVMMempool(*demoCount, *seed)
+	}
+
+	seen := make(map[string]struct{}, len(txs))
+	for _, tx := range txs {
+		seen[tx.Hash] = struct{}{}
+	}
+	if repeated := len(txs) - len(seen); repeated > 0 {
+		fmt.Fprintf(stderr, "Warning: %d transactions repeat the hash of an earlier one and are left out\n", repeated)
 	}
 
 	start := time.Now()
@@ -195,7 +221,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	printTextReport(stdout, out, elapsed)
+	var text strings.Builder
+	printTextReport(&text, out, elapsed)
+	if _, err := io.WriteString(stdout, printable(text.String())); err != nil {
+		fmt.Fprintf(stderr, "Failed to write the report: %v\n", err)
+		return 1
+	}
 	return 0
 }
 
@@ -265,12 +296,15 @@ func runBenchmark(spec string, workers int, seed int64, jsonOutput bool, stdout,
 	if jsonOutput {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(BenchmarkReport{
+		if err := enc.Encode(BenchmarkReport{
 			Version: version,
 			Workers: workers,
 			Seed:    seed,
 			Results: rows,
-		})
+		}); err != nil {
+			fmt.Fprintf(stderr, "Failed to encode JSON output: %v\n", err)
+			return 1
+		}
 		return 0
 	}
 
@@ -349,12 +383,23 @@ func printTextReport(w io.Writer, out OutputJSON, elapsed time.Duration) {
 }
 
 func writeJSONFile(path string, v any) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
+	return dag.WriteFileAtomic(path, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(v)
+	})
+}
+
+// printable escapes control characters. Hashes, addresses and slots come from
+// the input file and must not reach the terminal as escape sequences.
+func printable(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r == '\n' || unicode.IsPrint(r) {
+			b.WriteRune(r)
+		} else {
+			b.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
+		}
 	}
-	defer f.Close()
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	return enc.Encode(v)
+	return b.String()
 }

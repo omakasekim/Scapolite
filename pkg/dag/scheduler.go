@@ -1,6 +1,7 @@
 package dag
 
 import (
+	"container/heap"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -50,6 +51,8 @@ type Scheduler struct {
 	balanceViolations []BalanceViolation
 	hotspots          map[string]*hotspotAcc
 	lastReport        *ConflictReport
+	explicit          []Edge // edges from AddExplicitDependency, kept across rebuilds
+	stale             bool   // transactions were added since the last BuildGraph
 }
 
 type edgeKey struct{ from, to string }
@@ -90,11 +93,12 @@ func (s *Scheduler) Mode() string {
 func (s *Scheduler) SetAccountBalance(addr string, balance *big.Int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	norm := strings.ToLower(strings.TrimSpace(addr))
+	norm := evm.NormalizeAddress(addr)
 	if norm == "" || balance == nil {
 		return
 	}
 	s.initialBalances[norm] = new(big.Int).Set(balance)
+	s.stale = true
 }
 
 // SetAccountBalances registers multiple initial account balances (in wei).
@@ -102,11 +106,12 @@ func (s *Scheduler) SetAccountBalances(balances map[string]*big.Int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for addr, bal := range balances {
-		norm := strings.ToLower(strings.TrimSpace(addr))
+		norm := evm.NormalizeAddress(addr)
 		if norm == "" || bal == nil {
 			continue
 		}
 		s.initialBalances[norm] = new(big.Int).Set(bal)
+		s.stale = true
 	}
 }
 
@@ -128,7 +133,7 @@ func (s *Scheduler) AddTransaction(tx *Transaction) {
 
 	s.transactions = append(s.transactions, tx)
 	s.txMap[tx.Hash] = tx
-	s.inDegree[tx.Hash] = 0
+	s.stale = true
 }
 
 // AddEVMTransaction adapts and appends an evm.Transaction to the scheduling pool.
@@ -141,6 +146,7 @@ func (s *Scheduler) AddEVMTransaction(etx *evm.Transaction) {
 
 // AddExplicitDependency injects a manual dependency edge between two known transactions.
 // Useful for custom builder ordering constraints or cycle detection verification.
+// The edge stays in place when the graph is built again.
 func (s *Scheduler) AddExplicitDependency(fromHash, toHash string, depType DependencyType, detail string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -151,7 +157,8 @@ func (s *Scheduler) AddExplicitDependency(fromHash, toHash string, depType Depen
 	if _, ok := s.txMap[toHash]; !ok {
 		return ErrTransactionNotFound
 	}
-	if !s.hasEdgeLocked(fromHash, toHash) {
+	s.explicit = append(s.explicit, Edge{FromTx: fromHash, ToTx: toHash, Type: depType, Detail: detail})
+	if !s.stale && !s.hasEdgeLocked(fromHash, toHash) {
 		s.addEdgeLocked(fromHash, toHash, depType, "", detail)
 	}
 	return nil
@@ -162,6 +169,22 @@ func (s *Scheduler) AddExplicitDependency(fromHash, toHash string, depType Depen
 func (s *Scheduler) BuildGraph() *ConflictReport {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.buildGraphLocked()
+}
+
+// rlockBuilt takes the read lock, after building the graph if transactions were
+// added since the last build. Without this they would be missing from the result.
+func (s *Scheduler) rlockBuilt() {
+	s.mu.Lock()
+	if s.stale {
+		s.buildGraphLocked()
+	}
+	s.mu.Unlock()
+	s.mu.RLock()
+}
+
+func (s *Scheduler) buildGraphLocked() *ConflictReport {
+	s.stale = false
 
 	// Reset graph state.
 	s.adj = make(map[string][]*Edge, len(s.transactions))
@@ -205,6 +228,13 @@ func (s *Scheduler) BuildGraph() *ConflictReport {
 	// 3. Native ETH & explicit BalanceDelta hazard and overdraft violation detection.
 	s.buildBalanceHazardsLocked(report)
 
+	// Dependencies set by the caller.
+	for _, e := range s.explicit {
+		if !s.hasEdgeLocked(e.FromTx, e.ToTx) {
+			s.addEdgeLocked(e.FromTx, e.ToTx, e.Type, e.Key, e.Detail)
+		}
+	}
+
 	// 4. Schedule waves and compute critical-path and efficiency metrics.
 	waves, err := s.computeParallelWavesLocked()
 	if err != nil {
@@ -228,7 +258,7 @@ func (s *Scheduler) canonicalOrderLocked() []*Transaction {
 	senderTxs := make(map[string][]*Transaction)
 
 	for i, tx := range s.transactions {
-		sender := strings.ToLower(strings.TrimSpace(tx.From))
+		sender := evm.NormalizeAddress(tx.From)
 		senderPositions[sender] = append(senderPositions[sender], i)
 		senderTxs[sender] = append(senderTxs[sender], tx)
 	}
@@ -271,7 +301,7 @@ func (s *Scheduler) buildNonceDependenciesLocked(report *ConflictReport) {
 	bySender := make(map[string][]*Transaction)
 	senderOrder := make([]string, 0)
 	for _, tx := range s.ordered {
-		sender := strings.ToLower(strings.TrimSpace(tx.From))
+		sender := evm.NormalizeAddress(tx.From)
 		if sender == "" {
 			continue
 		}
@@ -345,33 +375,77 @@ func (s *Scheduler) buildNonceDependenciesLocked(report *ConflictReport) {
 }
 
 func (s *Scheduler) buildFastConflictsLocked(report *ConflictReport) {
-	lastAccessor := make(map[string]string) // normalized target address -> last txHash
+	lastAccessor := make(map[string]string) // normalized contract address -> last txHash
 	for _, tx := range s.ordered {
-		target := strings.ToLower(strings.TrimSpace(tx.To))
-		if target == "" {
-			continue
-		}
-		key := evm.ContractKey(target)
-		s.recordHotspotTouchLocked(key, tx.Hash, true)
+		for _, target := range touchedContracts(tx) {
+			key := evm.ContractKey(target)
+			s.recordHotspotTouchLocked(key, tx.Hash, true)
 
-		if prev, exists := lastAccessor[target]; exists && prev != tx.Hash {
-			if !s.hasEdgeLocked(prev, tx.Hash) {
+			if prev, exists := lastAccessor[target]; exists && !s.hasEdgeLocked(prev, tx.Hash) {
 				s.addEdgeLocked(prev, tx.Hash, DepWriteWrite, key,
 					fmt.Sprintf("Coarse contract address conflict on %s", target))
 				report.StateConflicts++
 				report.HazardBreakdown[DepWriteWrite]++
 				s.recordHotspotEdgeLocked(key, prev, tx.Hash, true)
 			}
+			lastAccessor[target] = tx.Hash
 		}
-		lastAccessor[target] = tx.Hash
 	}
+}
+
+// touchedContracts returns the recipient and every contract named in the slot
+// footprint or the access list, sorted and without duplicates.
+func touchedContracts(tx *Transaction) []string {
+	set := map[string]struct{}{evm.NormalizeAddress(tx.To): {}}
+	for contract := range tx.ReadSlots {
+		set[evm.NormalizeAddress(contract)] = struct{}{}
+	}
+	for contract := range tx.WriteSlots {
+		set[evm.NormalizeAddress(contract)] = struct{}{}
+	}
+	for _, tuple := range tx.AccessList {
+		set[evm.NormalizeAddress(tuple.Address)] = struct{}{}
+	}
+	delete(set, "")
+	delete(set, "create") // prefix of evm.CreateKey, not a contract
+	return sortedSetKeys(set)
 }
 
 func (s *Scheduler) buildDeepSlotConflictsLocked(report *ConflictReport) {
 	states := make(map[string]*slotState)
 
-	for _, tx := range s.ordered {
+	type footprint struct{ reads, writes map[string]struct{} }
+	footprints := make([]footprint, len(s.ordered))
+	opaque := make(map[string]struct{}) // contracts with a call of unknown footprint
+	for i, tx := range s.ordered {
 		readSet, writeSet := extractSlotSets(tx)
+		footprints[i] = footprint{readSet, writeSet}
+		for key := range writeSet {
+			if addr, ok := evm.SplitOpaqueKey(key); ok {
+				opaque[addr] = struct{}{}
+			}
+		}
+	}
+
+	for i, tx := range s.ordered {
+		readSet, writeSet := footprints[i].reads, footprints[i].writes
+		if len(opaque) > 0 {
+			// An opaque call may touch any slot of its contract, so every other
+			// access to that contract counts as a read of its opaque key: such
+			// accesses are ordered against the opaque calls but not among each other.
+			touched := make(map[string]struct{})
+			for _, set := range []map[string]struct{}{readSet, writeSet} {
+				for key := range set {
+					addr, _ := splitStorageKey(key)
+					if _, ok := opaque[addr]; ok {
+						touched[addr] = struct{}{}
+					}
+				}
+			}
+			for addr := range touched {
+				readSet[evm.OpaqueKey(addr)] = struct{}{}
+			}
+		}
 
 		// Process write (and read-write) slots in sorted order for deterministic edges.
 		writeKeys := sortedSetKeys(writeSet)
@@ -462,8 +536,8 @@ func (s *Scheduler) buildBalanceHazardsLocked(report *ConflictReport) {
 	}
 
 	for _, tx := range s.ordered {
-		from := strings.ToLower(strings.TrimSpace(tx.From))
-		to := strings.ToLower(strings.TrimSpace(tx.To))
+		from := evm.NormalizeAddress(tx.From)
+		to := evm.NormalizeAddress(tx.To)
 
 		balReads := make(map[string]struct{})
 		balWrites := make(map[string]struct{})
@@ -480,17 +554,18 @@ func (s *Scheduler) buildBalanceHazardsLocked(report *ConflictReport) {
 			balWrites[to] = struct{}{}
 		}
 		for _, acct := range tx.extraBalanceReads {
-			if norm := strings.ToLower(strings.TrimSpace(acct)); norm != "" {
+			if norm := evm.NormalizeAddress(acct); norm != "" {
 				balReads[norm] = struct{}{}
 			}
 		}
 		for _, acct := range tx.extraBalanceWrites {
-			if norm := strings.ToLower(strings.TrimSpace(acct)); norm != "" {
+			if norm := evm.NormalizeAddress(acct); norm != "" {
 				balWrites[norm] = struct{}{}
 			}
 		}
 
-		// Simulate tracked native balance transitions.
+		// Simulate tracked native balance transitions. A transaction that its
+		// sender cannot pay for does not run, so it credits nobody.
 		if from != "" {
 			if curBal, tracked := simBalances[from]; tracked {
 				required := tx.MaxGasCost()
@@ -514,7 +589,7 @@ func (s *Scheduler) buildBalanceHazardsLocked(report *ConflictReport) {
 				}
 			}
 		}
-		if to != "" && hasValue {
+		if to != "" && hasValue && !overdraftAccts[from] {
 			if curBal, tracked := simBalances[to]; tracked {
 				curBal.Add(curBal, tx.Value)
 			}
@@ -533,7 +608,7 @@ func (s *Scheduler) buildBalanceHazardsLocked(report *ConflictReport) {
 				if delta == nil || delta.Sign() == 0 {
 					continue
 				}
-				acct := strings.ToLower(strings.TrimSpace(rawAcct))
+				acct := evm.NormalizeAddress(rawAcct)
 				if acct == "" {
 					continue
 				}
@@ -739,16 +814,13 @@ func (s *Scheduler) recordHotspotEdgeLocked(key, fromHash, toHash string, isWrit
 
 // ComputeParallelWaves partitions transactions into sequentially dependent waves of parallel tasks.
 func (s *Scheduler) ComputeParallelWaves() ([][]*Transaction, error) {
-	s.mu.RLock()
+	s.rlockBuilt()
 	defer s.mu.RUnlock()
 	return s.computeParallelWavesLocked()
 }
 
 func (s *Scheduler) computeParallelWavesLocked() ([][]*Transaction, error) {
 	pool := s.ordered
-	if len(pool) == 0 {
-		pool = s.transactions
-	}
 	if len(pool) == 0 {
 		return nil, nil
 	}
@@ -807,7 +879,7 @@ func (s *Scheduler) computeParallelWavesLocked() ([][]*Transaction, error) {
 
 // TopologicalSort returns a valid sequential execution ordering.
 func (s *Scheduler) TopologicalSort() ([]*Transaction, error) {
-	s.mu.RLock()
+	s.rlockBuilt()
 	defer s.mu.RUnlock()
 
 	waves, err := s.computeParallelWavesLocked()
@@ -824,7 +896,7 @@ func (s *Scheduler) TopologicalSort() ([]*Transaction, error) {
 
 // ComputeCriticalPath returns both hop-based and gas-weighted critical paths across the DAG.
 func (s *Scheduler) ComputeCriticalPath() (CriticalPath, error) {
-	s.mu.RLock()
+	s.rlockBuilt()
 	defer s.mu.RUnlock()
 
 	waves, err := s.computeParallelWavesLocked()
@@ -926,7 +998,7 @@ func backtrackChain(end string, prev map[string]string) []string {
 
 // ComputeWaveMetrics evaluates per-wave gas totals, straggler latency, and load imbalance.
 func (s *Scheduler) ComputeWaveMetrics() ([]WaveMetrics, error) {
-	s.mu.RLock()
+	s.rlockBuilt()
 	defer s.mu.RUnlock()
 
 	waves, err := s.computeParallelWavesLocked()
@@ -972,7 +1044,7 @@ func (s *Scheduler) computeWaveMetricsLocked(waves [][]*Transaction) []WaveMetri
 // SimulateWorkers simulates parallel block execution on a fixed pool of numWorkers cores,
 // comparing synchronous wave-barrier dispatch against critical-path work-stealing DAG dispatch.
 func (s *Scheduler) SimulateWorkers(numWorkers int) (WorkerSimulation, error) {
-	s.mu.RLock()
+	s.rlockBuilt()
 	defer s.mu.RUnlock()
 
 	waves, err := s.computeParallelWavesLocked()
@@ -999,13 +1071,12 @@ func (s *Scheduler) simulateWorkersLocked(waves [][]*Transaction, numWorkers int
 		}
 	}
 
+	// More workers than transactions stay idle, so there is no need to model them.
+	active := min(numWorkers, len(topo))
+
 	// 1. Synchronous wave-barrier execution using Longest Processing Time (LPT) per wave.
 	var waveBarrierGas uint64
-	loads := make([]uint64, numWorkers)
 	for _, w := range waves {
-		for i := range loads {
-			loads[i] = 0
-		}
 		gasList := make([]uint64, len(w))
 		for i, tx := range w {
 			gasList[i] = tx.EffectiveGasLimit()
@@ -1013,20 +1084,12 @@ func (s *Scheduler) simulateWorkersLocked(waves [][]*Transaction, numWorkers int
 		sort.Slice(gasList, func(i, j int) bool {
 			return gasList[i] > gasList[j]
 		})
-		for _, g := range gasList {
-			minIdx := 0
-			for k := 1; k < numWorkers; k++ {
-				if loads[k] < loads[minIdx] {
-					minIdx = k
-				}
-			}
-			loads[minIdx] += g
-		}
+		loads := make(gasHeap, min(active, len(w)))
 		var waveMax uint64
-		for _, l := range loads {
-			if l > waveMax {
-				waveMax = l
-			}
+		for _, g := range gasList {
+			loads[0] += g // the least loaded worker
+			waveMax = max(waveMax, loads[0])
+			heap.Fix(&loads, 0)
 		}
 		waveBarrierGas += waveMax
 	}
@@ -1046,89 +1109,50 @@ func (s *Scheduler) simulateWorkersLocked(waves [][]*Transaction, numWorkers int
 
 	inDeg := make(map[string]int, len(topo))
 	earliestStart := make(map[string]uint64, len(topo))
-	ready := make([]*Transaction, 0, len(topo))
+	// Transactions whose dependencies are all dispatched wait in pending until
+	// their start time is reached, then in eligible until a worker takes them.
+	pending := &readyHeap{less: func(a, b readyTx) bool { return a.start < b.start }}
+	eligible := &readyHeap{less: func(a, b readyTx) bool {
+		if a.rem != b.rem {
+			return a.rem > b.rem
+		}
+		return a.order < b.order
+	}}
+	push := func(tx *Transaction) {
+		heap.Push(pending, readyTx{tx: tx, start: earliestStart[tx.Hash], rem: remCritGas[tx.Hash], order: s.orderIndex[tx.Hash]})
+	}
 	for _, tx := range topo {
-		deg := s.inDegree[tx.Hash]
-		inDeg[tx.Hash] = deg
-		if deg == 0 {
-			ready = append(ready, tx)
+		inDeg[tx.Hash] = s.inDegree[tx.Hash]
+		if inDeg[tx.Hash] == 0 {
+			push(tx)
 		}
 	}
 
-	workerFreeAt := make([]uint64, numWorkers)
-	scheduled := 0
-
-	for scheduled < len(topo) {
-		minWorkerIdx := 0
-		for k := 1; k < numWorkers; k++ {
-			if workerFreeAt[k] < workerFreeAt[minWorkerIdx] {
-				minWorkerIdx = k
-			}
+	workerFreeAt := make(gasHeap, active)
+	var workStealingGas uint64
+	for scheduled := 0; scheduled < len(topo); scheduled++ {
+		clock := workerFreeAt[0]
+		if eligible.Len() == 0 && pending.items[0].start > clock {
+			clock = pending.items[0].start // every free worker waits for this one
 		}
-		clock := workerFreeAt[minWorkerIdx]
-
-		// Determine if any ready transaction is eligible at current worker clock;
-		// if not, advance clock to the earliest ready transaction start time.
-		hasEligible := false
-		var minReadyStart uint64
-		for i, tx := range ready {
-			es := earliestStart[tx.Hash]
-			if i == 0 || es < minReadyStart {
-				minReadyStart = es
-			}
-			if es <= clock {
-				hasEligible = true
-			}
+		for pending.Len() > 0 && pending.items[0].start <= clock {
+			heap.Push(eligible, heap.Pop(pending))
 		}
-		if !hasEligible {
-			clock = minReadyStart
-		}
+		chosen := heap.Pop(eligible).(readyTx)
 
-		// Pick the eligible ready transaction with maximum remaining critical-path gas.
-		bestIdx := -1
-		for i, tx := range ready {
-			if earliestStart[tx.Hash] > clock {
-				continue
-			}
-			if bestIdx == -1 {
-				bestIdx = i
-				continue
-			}
-			curRem := remCritGas[tx.Hash]
-			bestRem := remCritGas[ready[bestIdx].Hash]
-			if curRem > bestRem || (curRem == bestRem && s.orderIndex[tx.Hash] < s.orderIndex[ready[bestIdx].Hash]) {
-				bestIdx = i
-			}
-		}
+		finish := max(workerFreeAt[0], chosen.start) + chosen.tx.EffectiveGasLimit()
+		workerFreeAt[0] = finish
+		heap.Fix(&workerFreeAt, 0)
+		workStealingGas = max(workStealingGas, finish)
 
-		chosen := ready[bestIdx]
-		// Remove chosen from ready slice.
-		ready[bestIdx] = ready[len(ready)-1]
-		ready = ready[:len(ready)-1]
-
-		start := workerFreeAt[minWorkerIdx]
-		if earliestStart[chosen.Hash] > start {
-			start = earliestStart[chosen.Hash]
-		}
-		finish := start + chosen.EffectiveGasLimit()
-		workerFreeAt[minWorkerIdx] = finish
-		scheduled++
-
-		for _, edge := range s.adj[chosen.Hash] {
+		for _, edge := range s.adj[chosen.tx.Hash] {
 			if finish > earliestStart[edge.ToTx] {
 				earliestStart[edge.ToTx] = finish
 			}
 			inDeg[edge.ToTx]--
 			if inDeg[edge.ToTx] == 0 {
-				ready = append(ready, s.txMap[edge.ToTx])
+				push(s.txMap[edge.ToTx])
 			}
-		}
-	}
-
-	var workStealingGas uint64
-	for _, t := range workerFreeAt {
-		if t > workStealingGas {
-			workStealingGas = t
 		}
 	}
 
@@ -1151,7 +1175,7 @@ func (s *Scheduler) simulateWorkersLocked(waves [][]*Transaction, numWorkers int
 
 // ComputeHotspots returns the top contended storage slots and accounts ranked by dependency edge count.
 func (s *Scheduler) ComputeHotspots(limit int) []ContentionHotspot {
-	s.mu.RLock()
+	s.rlockBuilt()
 	defer s.mu.RUnlock()
 	return s.computeHotspotsLocked(limit)
 }
@@ -1189,7 +1213,7 @@ func (s *Scheduler) computeHotspotsLocked(limit int) []ContentionHotspot {
 
 // Edges returns a snapshot of all directed dependency edges in the constructed graph.
 func (s *Scheduler) Edges() []*Edge {
-	s.mu.RLock()
+	s.rlockBuilt()
 	defer s.mu.RUnlock()
 	out := make([]*Edge, len(s.edges))
 	for i, e := range s.edges {
@@ -1201,7 +1225,7 @@ func (s *Scheduler) Edges() []*Edge {
 
 // NonceAnomalies returns detected duplicate-nonce conflicts and nonce sequence gaps.
 func (s *Scheduler) NonceAnomalies() []NonceAnomaly {
-	s.mu.RLock()
+	s.rlockBuilt()
 	defer s.mu.RUnlock()
 	out := make([]NonceAnomaly, len(s.nonceAnomalies))
 	copy(out, s.nonceAnomalies)
@@ -1210,19 +1234,19 @@ func (s *Scheduler) NonceAnomalies() []NonceAnomaly {
 
 // BalanceViolations returns detected account overdraft / balance drain violations.
 func (s *Scheduler) BalanceViolations() []BalanceViolation {
-	s.mu.RLock()
+	s.rlockBuilt()
 	defer s.mu.RUnlock()
 	out := make([]BalanceViolation, len(s.balanceViolations))
 	copy(out, s.balanceViolations)
 	return out
 }
 
-// Analyze builds the graph (if needed) and returns a complete ScheduleAnalysis report
+// Analyze builds the graph and returns a complete ScheduleAnalysis report
 // including critical paths, per-wave metrics, worker simulation, hotspots, and anomalies.
 func (s *Scheduler) Analyze(numWorkers, hotspotLimit int) (*ScheduleAnalysis, error) {
-	report := s.BuildGraph()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	report := s.buildGraphLocked()
 
 	waves, err := s.computeParallelWavesLocked()
 	if err != nil {
@@ -1248,22 +1272,37 @@ func extractSlotSets(tx *Transaction) (map[string]struct{}, map[string]struct{})
 	readSet := make(map[string]struct{})
 	writeSet := make(map[string]struct{})
 
+	// A transaction built by hand may carry calldata without a footprint.
+	if len(tx.Data) > 0 && len(tx.ReadSlots) == 0 && len(tx.WriteSlots) == 0 {
+		derived := tx.ToEVMTransaction()
+		for key := range derived.ReadSet {
+			if !evm.IsBalanceKey(key) {
+				readSet[key] = struct{}{}
+			}
+		}
+		for key := range derived.WriteSet {
+			if !evm.IsBalanceKey(key) {
+				writeSet[key] = struct{}{}
+			}
+		}
+	}
+
 	for contract, slots := range tx.ReadSlots {
-		addr := strings.ToLower(strings.TrimSpace(contract))
+		addr := evm.NormalizeAddress(contract)
 		for _, slot := range slots {
 			key := evm.StorageKey{Address: addr, Slot: slot}.String()
 			readSet[key] = struct{}{}
 		}
 	}
 	for contract, slots := range tx.WriteSlots {
-		addr := strings.ToLower(strings.TrimSpace(contract))
+		addr := evm.NormalizeAddress(contract)
 		for _, slot := range slots {
 			key := evm.StorageKey{Address: addr, Slot: slot}.String()
 			writeSet[key] = struct{}{}
 		}
 	}
 	for _, tuple := range tx.AccessList {
-		addr := strings.ToLower(strings.TrimSpace(tuple.Address))
+		addr := evm.NormalizeAddress(tuple.Address)
 		if addr == "" {
 			continue
 		}
@@ -1288,4 +1327,40 @@ func sortedSetKeys(m map[string]struct{}) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// gasHeap is a min-heap of worker loads or finishing times.
+type gasHeap []uint64
+
+func (h gasHeap) Len() int           { return len(h) }
+func (h gasHeap) Less(i, j int) bool { return h[i] < h[j] }
+func (h gasHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *gasHeap) Push(x any)        { *h = append(*h, x.(uint64)) }
+func (h *gasHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+type readyTx struct {
+	tx    *Transaction
+	start uint64 // earliest start: the latest finish among its dependencies
+	rem   uint64 // gas on the longest chain from here to the end
+	order int
+}
+
+type readyHeap struct {
+	items []readyTx
+	less  func(a, b readyTx) bool
+}
+
+func (h *readyHeap) Len() int           { return len(h.items) }
+func (h *readyHeap) Less(i, j int) bool { return h.less(h.items[i], h.items[j]) }
+func (h *readyHeap) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *readyHeap) Push(x any)         { h.items = append(h.items, x.(readyTx)) }
+func (h *readyHeap) Pop() any {
+	x := h.items[len(h.items)-1]
+	h.items = h.items[:len(h.items)-1]
+	return x
 }

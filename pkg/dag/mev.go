@@ -88,10 +88,18 @@ func (md *MEVDetector) DetectThreats() []MEVAlert {
 		if len(writers) < 3 {
 			continue
 		}
+		// A pool can have thousands of writers, so look up the positions of each
+		// sender instead of scanning for the back-run of every pair.
+		positions := make(map[string][]int)
+		for i, tx := range writers {
+			positions[tx.From] = append(positions[tx.From], i)
+		}
 		for i := 0; i < len(writers)-2; i++ {
 			txA := writers[i]
+			own := positions[txA.From]
+			last := own[len(own)-1]
 			tipA := txA.EffectiveGasTip()
-			for j := i + 1; j < len(writers)-1; j++ {
+			for j := i + 1; j < last; j++ {
 				txB := writers[j]
 				if txA.From == txB.From {
 					continue
@@ -101,28 +109,23 @@ func (md *MEVDetector) DetectThreats() []MEVAlert {
 					continue
 				}
 
-				for k := j + 1; k < len(writers); k++ {
-					txC := writers[k]
-					if txC.From != txA.From {
-						continue
-					}
-					sig := txA.Hash + "|" + txB.Hash + "|" + txC.Hash
-					if _, dup := seenSandwich[sig]; dup {
-						break
-					}
-					seenSandwich[sig] = struct{}{}
-					sandwichPairs[txB.Hash+"|"+txC.Hash] = struct{}{}
-
-					alerts = append(alerts, MEVAlert{
-						Type:          MEVSandwich,
-						Severity:      "HIGH",
-						TxHashes:      []string{txA.Hash, txB.Hash, txC.Hash},
-						ConflictedKey: key,
-						Description: fmt.Sprintf("Sandwich attack detected on %s: attacker (%s) front-ran victim (%s) with tip %s vs %s, then back-ran with %s",
-							key, shortAddr(txA.From), shortAddr(txB.From), tipA.String(), tipB.String(), shortHash(txC.Hash)),
-					})
-					break // Match closest backrun leg per (frontrun, victim)
+				// Closest back-run leg after the victim; last > j, so there is one.
+				txC := writers[own[sort.SearchInts(own, j+1)]]
+				sig := txA.Hash + "|" + txB.Hash + "|" + txC.Hash
+				if _, dup := seenSandwich[sig]; dup {
+					continue
 				}
+				seenSandwich[sig] = struct{}{}
+				sandwichPairs[txB.Hash+"|"+txC.Hash] = struct{}{}
+
+				alerts = append(alerts, MEVAlert{
+					Type:          MEVSandwich,
+					Severity:      "HIGH",
+					TxHashes:      []string{txA.Hash, txB.Hash, txC.Hash},
+					ConflictedKey: key,
+					Description: fmt.Sprintf("Sandwich attack detected on %s: attacker (%s) front-ran victim (%s) with tip %s vs %s, then back-ran with %s",
+						key, shortAddr(txA.From), shortAddr(txB.From), tipA.String(), tipB.String(), shortHash(txC.Hash)),
+				})
 			}
 		}
 	}
@@ -151,7 +154,7 @@ func (md *MEVDetector) DetectThreats() []MEVAlert {
 			diff := new(big.Int).Sub(tipA, tipB)
 			ratio := new(big.Int).Mul(diff, big.NewInt(100))
 			ratio.Div(ratio, tipB)
-			if ratio.Int64() >= 20 {
+			if ratio.Cmp(big.NewInt(20)) >= 0 {
 				pairKey := txA.Hash + "|" + txB.Hash
 				if _, dup := seenFrontrun[pairKey]; dup {
 					continue
@@ -163,8 +166,8 @@ func (md *MEVDetector) DetectThreats() []MEVAlert {
 					Severity:      "MEDIUM",
 					TxHashes:      []string{txA.Hash, txB.Hash},
 					ConflictedKey: key,
-					Description: fmt.Sprintf("Priority gas frontrunning on %s: %s (tip: %s) outbid %s (tip: %s) by %d%%",
-						key, shortHash(txA.Hash), tipA.String(), shortHash(txB.Hash), tipB.String(), ratio.Int64()),
+					Description: fmt.Sprintf("Priority gas frontrunning on %s: %s (tip: %s) outbid %s (tip: %s) by %s%%",
+						key, shortHash(txA.Hash), tipA.String(), shortHash(txB.Hash), tipB.String(), ratio.String()),
 				})
 			}
 		}

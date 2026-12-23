@@ -48,27 +48,41 @@ type StorageKey struct {
 
 // String returns the canonical lowercase "address:slot" representation.
 func (k StorageKey) String() string {
-	return fmt.Sprintf("%s:%s", normalizeHex(k.Address), strings.ToLower(k.Slot))
+	return NormalizeAddress(k.Address) + ":" + normalizeSlot(k.Slot)
+}
+
+// opaqueSlot stands for the whole state of a contract. A call whose footprint is
+// unknown writes it, and so conflicts with every other access to that contract.
+const opaqueSlot = "contract:opaque_state"
+
+// OpaqueKey returns the key that stands for the whole state of a contract.
+func OpaqueKey(addr string) string {
+	return NormalizeAddress(addr) + ":" + opaqueSlot
+}
+
+// SplitOpaqueKey returns the contract of a key made by OpaqueKey.
+func SplitOpaqueKey(key string) (addr string, ok bool) {
+	return strings.CutSuffix(key, ":"+opaqueSlot)
 }
 
 // NonceKey returns the canonical account nonce key for an address.
 func NonceKey(addr string) string {
-	return "nonce:" + normalizeHex(addr)
+	return "nonce:" + NormalizeAddress(addr)
 }
 
 // BalanceKey returns the canonical native ETH balance key for an address.
 func BalanceKey(addr string) string {
-	return "balance:" + normalizeHex(addr)
+	return "balance:" + NormalizeAddress(addr)
 }
 
 // CreateKey returns the canonical contract creation key for a sender and nonce.
 func CreateKey(from string, nonce uint64) string {
-	return fmt.Sprintf("create:%s:%d", normalizeHex(from), nonce)
+	return fmt.Sprintf("create:%s:%d", NormalizeAddress(from), nonce)
 }
 
 // ContractKey returns the canonical coarse contract lock key for an address.
 func ContractKey(addr string) string {
-	return "contract:" + normalizeHex(addr)
+	return "contract:" + NormalizeAddress(addr)
 }
 
 // IsBalanceKey reports whether key represents a native account balance state entry.
@@ -120,17 +134,8 @@ func NewTransaction(hash, from, to string, nonce uint64, gasPrice, maxPriority *
 
 // NewValueTransaction initializes a transaction with explicit ETH value and gas limit.
 func NewValueTransaction(hash, from, to string, nonce uint64, value, gasPrice, maxPriority *big.Int, gasLimit uint64, data []byte, accessList []AccessTuple) *Transaction {
-	normFrom := normalizeHex(from)
-	normTo := normalizeHex(to)
-	if hash == "" {
-		valStr := "0"
-		if value != nil {
-			valStr = value.String()
-		}
-		h := sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%d:%s:%x", normFrom, normTo, nonce, valStr, data)))
-		hash = "0x" + hex.EncodeToString(h[:])
-	}
-
+	normFrom := NormalizeAddress(from)
+	normTo := NormalizeAddress(to)
 	tx := &Transaction{
 		Hash:        normalizeHex(hash),
 		From:        normFrom,
@@ -148,19 +153,29 @@ func NewValueTransaction(hash, from, to string, nonce uint64, value, gasPrice, m
 	return tx
 }
 
+// syntheticHash identifies a transaction that came without a hash. It covers
+// every field, so that a replacement which only raises the fee stays distinct.
+func (tx *Transaction) syntheticHash() string {
+	amount := func(v *big.Int) string {
+		if v == nil {
+			return "0"
+		}
+		return v.String()
+	}
+	h := sha256.Sum256([]byte(fmt.Sprintf("%q:%q:%d:%s:%s:%s:%d:%x:%q:%q:%q:%v",
+		tx.From, tx.To, tx.Nonce, amount(tx.Value), amount(tx.GasPrice), amount(tx.MaxPriority),
+		tx.GasLimit, tx.Data, tx.AccessList, tx.ReadSlots, tx.WriteSlots, tx.BalanceDelta)))
+	return "0x" + hex.EncodeToString(h[:])
+}
+
 // DeriveStateAccess recomputes canonical storage and balance access sets from
 // explicit footprints, EIP-2930 access lists, value transfers, and ABI calldata.
 func (tx *Transaction) DeriveStateAccess() {
 	tx.Hash = normalizeHex(tx.Hash)
-	tx.From = normalizeHex(tx.From)
-	tx.To = normalizeHex(tx.To)
+	tx.From = NormalizeAddress(tx.From)
+	tx.To = NormalizeAddress(tx.To)
 	if tx.Hash == "" {
-		valStr := "0"
-		if tx.Value != nil {
-			valStr = tx.Value.String()
-		}
-		h := sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%d:%s:%x", tx.From, tx.To, tx.Nonce, valStr, tx.Data)))
-		tx.Hash = "0x" + hex.EncodeToString(h[:])
+		tx.Hash = tx.syntheticHash()
 	}
 
 	tx.ReadSet = make(map[string]struct{})
@@ -194,14 +209,14 @@ func (tx *Transaction) DeriveStateAccess() {
 	// 3. Explicit storage slot footprints (ReadSlots / WriteSlots).
 	hasExplicitSlots := len(tx.ReadSlots) > 0 || len(tx.WriteSlots) > 0
 	for contract, slots := range tx.ReadSlots {
-		addr := normalizeHex(contract)
+		addr := NormalizeAddress(contract)
 		for _, slot := range slots {
 			key := StorageKey{Address: addr, Slot: slot}.String()
 			tx.ReadSet[key] = struct{}{}
 		}
 	}
 	for contract, slots := range tx.WriteSlots {
-		addr := normalizeHex(contract)
+		addr := NormalizeAddress(contract)
 		for _, slot := range slots {
 			key := StorageKey{Address: addr, Slot: slot}.String()
 			tx.WriteSet[key] = struct{}{}
@@ -210,7 +225,7 @@ func (tx *Transaction) DeriveStateAccess() {
 
 	// 4. Explicit balance deltas.
 	for acct, delta := range tx.BalanceDelta {
-		addr := normalizeHex(acct)
+		addr := NormalizeAddress(acct)
 		if addr == "" || delta == nil || delta.Sign() == 0 {
 			continue
 		}
@@ -223,9 +238,9 @@ func (tx *Transaction) DeriveStateAccess() {
 
 	// 5. EIP-2930 / EIP-1559 AccessList warming.
 	// EIP-2930 does not distinguish read-only vs read-write slots, so declared
-	// storage keys are conservatively marked RW unless explicit slots already cover them.
+	// storage keys are conservatively marked RW.
 	for _, tuple := range tx.AccessList {
-		addr := normalizeHex(tuple.Address)
+		addr := NormalizeAddress(tuple.Address)
 		if addr == "" {
 			continue
 		}
@@ -344,13 +359,18 @@ func (tx *Transaction) DeriveStateAccess() {
 				tx.markOpaqueContract(tx.To)
 			}
 		}
-	} else if tx.To != "" && hasExplicitSlots {
+	} else if tx.To != "" && (hasExplicitSlots || len(tx.Data) > 0) {
+		// One to three bytes of calldata cannot select a function: the call
+		// reaches the fallback function, which may do anything.
 		tx.Action = "contract_call"
+		if !hasExplicitSlots && len(tx.AccessList) == 0 {
+			tx.markOpaqueContract(tx.To)
+		}
 	}
 }
 
 func (tx *Transaction) markBalanceWrite(addr string) {
-	addr = normalizeHex(addr)
+	addr = NormalizeAddress(addr)
 	if addr == "" {
 		return
 	}
@@ -359,7 +379,7 @@ func (tx *Transaction) markBalanceWrite(addr string) {
 }
 
 func (tx *Transaction) markBalanceReadWrite(addr string) {
-	addr = normalizeHex(addr)
+	addr = NormalizeAddress(addr)
 	if addr == "" {
 		return
 	}
@@ -370,14 +390,15 @@ func (tx *Transaction) markBalanceReadWrite(addr string) {
 }
 
 func (tx *Transaction) markOpaqueContract(addr string) {
-	key := StorageKey{Address: addr, Slot: "contract:opaque_state"}.String()
+	key := OpaqueKey(addr)
 	tx.ReadSet[key] = struct{}{}
 	tx.WriteSet[key] = struct{}{}
 }
 
-// EffectiveGasTip returns the EIP-1559 priority fee if positive, falling back to legacy gasPrice.
+// EffectiveGasTip returns the EIP-1559 priority fee if it is set, also when it is
+// zero, and the gas price of a legacy transaction otherwise.
 func (tx *Transaction) EffectiveGasTip() *big.Int {
-	if tx.MaxPriority != nil && tx.MaxPriority.Sign() > 0 {
+	if tx.MaxPriority != nil && tx.MaxPriority.Sign() >= 0 {
 		return new(big.Int).Set(tx.MaxPriority)
 	}
 	if tx.GasPrice != nil && tx.GasPrice.Sign() > 0 {
@@ -487,6 +508,37 @@ func copyUint256Word(dst []byte, val *big.Int) {
 		b = b[len(b)-32:]
 	}
 	copy(dst[32-len(b):], b)
+}
+
+// NormalizeAddress returns the one spelling of an address used in keys: lower
+// case, without surrounding space, and with the 0x prefix when it was left out
+// of a full 40-digit address.
+func NormalizeAddress(s string) string {
+	s = normalizeHex(s)
+	if len(s) == 40 && isHexDigits(s) {
+		return "0x" + s
+	}
+	return s
+}
+
+// normalizeSlot returns the one spelling of a storage slot used in keys. A slot
+// is a 256-bit number, so 0x1, 0x01 and the padded form name the same slot.
+func normalizeSlot(s string) string {
+	s = normalizeHex(s)
+	digits, ok := strings.CutPrefix(s, "0x")
+	if !ok || len(digits) >= 64 || !isHexDigits(digits) {
+		return s
+	}
+	return "0x" + strings.Repeat("0", 64-len(digits)) + digits
+}
+
+func isHexDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return s != ""
 }
 
 func normalizeHex(s string) string {

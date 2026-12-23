@@ -1,14 +1,17 @@
 package dag
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/omakasekim/Scapolite/pkg/evm"
@@ -17,12 +20,30 @@ import (
 // IngestMempoolJSON parses an array of scheduler transactions from a reader or file.
 func IngestMempoolJSON(r io.Reader) ([]*Transaction, error) {
 	var txs []*Transaction
-	dec := json.NewDecoder(r)
-	if err := dec.Decode(&txs); err != nil {
+	if err := decodeWhole(r, &txs); err != nil {
 		return nil, fmt.Errorf("failed to decode mempool JSON: %w", err)
 	}
 	return txs, nil
 }
+
+// decodeWhole decodes the one JSON value in r and refuses anything after it, so
+// that two concatenated files are not taken for the first one alone.
+func decodeWhole(r io.Reader, v any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return errors.New("the input is empty")
+		}
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected data after the transaction array")
+	}
+	return nil
+}
+
+// maxGasLimit is far above the gas of any block. It keeps sums of gas in range.
+const maxGasLimit = 1 << 40
 
 // rawEVMTransaction accepts both Ethereum/EIP-2930 camelCase JSON and Scapolite snake_case JSON.
 // Integer quantities may be JSON numbers, decimal strings, or Ethereum JSON-RPC 0x-hex strings.
@@ -34,6 +55,8 @@ type rawEVMTransaction struct {
 	Value            json.RawMessage            `json:"value,omitempty"`
 	GasPrice         json.RawMessage            `json:"gasPrice,omitempty"`
 	GasPriceSnake    json.RawMessage            `json:"gas_price,omitempty"`
+	MaxFee           json.RawMessage            `json:"maxFeePerGas,omitempty"`
+	MaxFeeSnake      json.RawMessage            `json:"max_fee_per_gas,omitempty"`
 	MaxPriority      json.RawMessage            `json:"maxPriorityFeePerGas,omitempty"`
 	MaxPrioritySnake json.RawMessage            `json:"max_priority_fee_per_gas,omitempty"`
 	GasLimit         json.RawMessage            `json:"gasLimit,omitempty"`
@@ -51,14 +74,22 @@ type rawEVMTransaction struct {
 // IngestEVMMempoolJSON parses a JSON array of EVM transactions in either Ethereum RPC /
 // EIP-2930 format or Scapolite slot-footprint format and derives each transaction's access sets.
 func IngestEVMMempoolJSON(r io.Reader) ([]*evm.Transaction, error) {
-	var rawList []rawEVMTransaction
-	dec := json.NewDecoder(r)
-	if err := dec.Decode(&rawList); err != nil {
+	var rawList []*rawEVMTransaction
+	if err := decodeWhole(r, &rawList); err != nil {
 		return nil, fmt.Errorf("failed to decode EVM mempool JSON: %w", err)
+	}
+	if rawList == nil {
+		return nil, errors.New("failed to decode EVM mempool JSON: expected an array of transactions, got null")
 	}
 
 	txs := make([]*evm.Transaction, 0, len(rawList))
 	for i, raw := range rawList {
+		if raw == nil {
+			return nil, fmt.Errorf("tx[%d] is null", i)
+		}
+		if strings.TrimSpace(raw.From) == "" {
+			return nil, fmt.Errorf("tx[%d] has no from address", i)
+		}
 		nonce, err := parseUint64Flex(raw.Nonce)
 		if err != nil {
 			return nil, fmt.Errorf("tx[%d] invalid nonce: %w", i, err)
@@ -72,6 +103,13 @@ func IngestEVMMempoolJSON(r io.Reader) ([]*evm.Transaction, error) {
 		gpRaw := raw.GasPrice
 		if len(gpRaw) == 0 {
 			gpRaw = raw.GasPriceSnake
+		}
+		// The sender of an EIP-1559 transaction must hold the maximum fee.
+		if isAbsent(gpRaw) {
+			gpRaw = raw.MaxFee
+		}
+		if isAbsent(gpRaw) {
+			gpRaw = raw.MaxFeeSnake
 		}
 		gp, err := parseNonNegativeBigIntFlex(gpRaw)
 		if err != nil {
@@ -92,6 +130,9 @@ func IngestEVMMempoolJSON(r io.Reader) ([]*evm.Transaction, error) {
 			g, err := parseUint64Flex(gasRaw)
 			if err != nil {
 				return nil, fmt.Errorf("tx[%d] invalid gas limit: %w", i, err)
+			}
+			if g > maxGasLimit {
+				return nil, fmt.Errorf("tx[%d] invalid gas limit: %d is above the maximum of %d", i, g, uint64(maxGasLimit))
 			}
 			if gasLimit == 0 {
 				gasLimit = g
@@ -208,12 +249,7 @@ func DumpEVMMempoolJSON(w io.Writer, txs []*evm.Transaction) error {
 
 // ExportEVMMempoolFile writes an EVM mempool batch to disk as JSON.
 func ExportEVMMempoolFile(path string, txs []*evm.Transaction) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return DumpEVMMempoolJSON(f, txs)
+	return WriteFileAtomic(path, func(w io.Writer) error { return DumpEVMMempoolJSON(w, txs) })
 }
 
 // GenerateSyntheticMempool creates a deterministic batch of scheduler transactions for benchmarking.
@@ -434,14 +470,60 @@ func DumpMempoolJSON(w io.Writer, txs []*Transaction) error {
 
 // ExportMempoolFile writes a scheduler mempool batch to disk.
 func ExportMempoolFile(path string, txs []*Transaction) error {
-	f, err := os.Create(path)
+	return WriteFileAtomic(path, func(w io.Writer) error { return DumpMempoolJSON(w, txs) })
+}
+
+// WriteFileAtomic writes a file through a temporary one in the same folder, so
+// that a failure leaves an existing file as it was. Pipes and devices are
+// written directly.
+func WriteFileAtomic(path string, write func(io.Writer) error) error {
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		if !fi.Mode().IsRegular() {
+			f, err := os.OpenFile(path, os.O_WRONLY, 0)
+			if err != nil {
+				return err
+			}
+			err = write(f)
+			return errors.Join(err, f.Close())
+		}
+		mode = fi.Mode().Perm()
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return DumpMempoolJSON(f, txs)
+	buf := bufio.NewWriter(f)
+	err = write(buf)
+	if err == nil {
+		err = buf.Flush()
+	}
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
 }
 
+func isAbsent(raw json.RawMessage) bool {
+	return len(raw) == 0 || string(raw) == "null"
+}
+
+// parseBigIntFlex parses an integer of at most 256 bits, the EVM word size.
 func parseBigIntFlex(raw json.RawMessage) (*big.Int, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" || trimmed == `""` {
@@ -458,9 +540,15 @@ func parseBigIntFlex(raw json.RawMessage) (*big.Int, error) {
 		trimmed = trimmed[2:]
 		base = 16
 	}
+	if len(trimmed) > 100 { // 2^256 has 78 decimal digits
+		return nil, fmt.Errorf("integer with %d digits does not fit 256 bits", len(trimmed))
+	}
 	val, ok := new(big.Int).SetString(trimmed, base)
 	if !ok {
 		return nil, fmt.Errorf("cannot parse integer %q", string(raw))
+	}
+	if val.BitLen() > 256 {
+		return nil, fmt.Errorf("integer %s does not fit 256 bits", val.String())
 	}
 	return val, nil
 }

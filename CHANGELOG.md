@@ -5,6 +5,34 @@ All notable changes to Scapolite will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Schedules that ran conflicting transactions in the same wave:
+  - a call with an unknown selector was ordered only against other such calls, not against decoded calls or explicit
+    slots of the same contract; calls with one to three bytes of calldata counted as plain transfers;
+  - fast mode looked only at the recipient and missed contracts named in the slot footprint or the access list;
+  - `0x1`, `0x01` and the padded form of a slot, and addresses without `0x`, were different keys;
+  - a sender whose fee is given only as `maxFeePerGas` was not linked to transactions that change its balance;
+  - transactions built by hand with calldata but no slots were taken as independent.
+- Transactions added after `BuildGraph` were missing from the schedule, and `AddExplicitDependency` was forgotten when
+  the graph was built again, which `Analyze` always does.
+- Two transactions without a hash that differ only in the fee (a replacement) were merged into one. The derived hash now
+  covers every field, so hashes of generated pools change.
+- A zero priority fee was read as the full gas price in MEV detection and replacement order.
+- An unaffordable transfer still credited its recipient in the balance check.
+- Sandwich detection took cubic time and the worker simulation quadratic time and memory for every worker: 5,000 swaps
+  on one pool did not finish in 90 seconds.
+- Ingestion ignored data after the array and accepted `null`, entries without `from`, amounts above 256 bits and gas
+  limits that overflow the totals.
+- Files are written through a temporary file, so a failed export keeps the old one. Write errors on stdout are reported.
+- `-h` exits with 0. Extra arguments, a negative `-gen` and `-gen` together with `-f` are errors.
+- Control characters from the input are escaped in the text report.
+
+### Changed
+- README: the speedup is a property of the schedule, not measured execution, and the limits of footprint inference are
+  listed. Transactions left out because of a repeated hash are reported on stderr.
+
 ## [0.3.0] - 2026-12-22
 
 ### Changed

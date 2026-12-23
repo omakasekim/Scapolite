@@ -54,12 +54,13 @@ func (tx *Transaction) EffectiveGasLimit() uint64 {
 	return evm.DefaultTransferGas
 }
 
-// EffectiveGasTip returns the EIP-1559 priority fee if positive, else legacy GasPrice.
+// EffectiveGasTip returns the EIP-1559 priority fee if it is set, also when it is
+// zero, else the legacy GasPrice.
 func (tx *Transaction) EffectiveGasTip() *big.Int {
 	if tx == nil {
 		return big.NewInt(0)
 	}
-	if tx.MaxPriority != nil && tx.MaxPriority.Sign() > 0 {
+	if tx.MaxPriority != nil && tx.MaxPriority.Sign() >= 0 {
 		return new(big.Int).Set(tx.MaxPriority)
 	}
 	if tx.GasPrice != nil && tx.GasPrice.Sign() > 0 {
@@ -110,7 +111,7 @@ func FromEVMTransaction(etx *evm.Transaction) *Transaction {
 		balDelta = make(map[string]*big.Int, len(etx.BalanceDelta))
 		for k, v := range etx.BalanceDelta {
 			if v != nil {
-				balDelta[strings.ToLower(k)] = new(big.Int).Set(v)
+				balDelta[evm.NormalizeAddress(k)] = new(big.Int).Set(v)
 			}
 		}
 	}

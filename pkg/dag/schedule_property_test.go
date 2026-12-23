@@ -91,7 +91,7 @@ func conflictOracle(mode string, a, b *Transaction) string {
 		if a.To != "" && strings.EqualFold(a.To, b.To) {
 			return "contract " + a.To
 		}
-		return ""
+		// Whatever deep mode orders by slot, fast mode must order by contract.
 	}
 	ra, wa := extractSlotSets(a)
 	rb, wb := extractSlotSets(b)
