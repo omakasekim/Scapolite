@@ -16,7 +16,7 @@ import (
 	"github.com/omakasekim/Scapolite/pkg/evm"
 )
 
-const version = "0.3.2"
+const version = "0.3.3"
 
 // OutputJSON is the structured CLI report format for block builder pipelines.
 type OutputJSON struct {

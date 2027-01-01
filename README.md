@@ -39,7 +39,7 @@ Parallel Execution Schedule (Wave 1 || Wave 2 || ... || Wave N)
 
 ## Technical Specifications
 
-| Dimension / Metric | Scapolite v0.3.2 Specification |
+| Dimension / Metric | Scapolite v0.3.3 Specification |
 | :--- | :--- |
 | **Language & Runtime** | Go 1.23 or later (Standard Library Only) |
 | **External Dependencies** | 0 external packages (Standard Library sort, sync, crypto, encoding) |
@@ -83,7 +83,7 @@ go build -v -o bin/scapolite ./cmd/scapolite
 
 Output (abridged; timings vary by machine):
 ```
-Scapolite v0.3.2 - EVM Dependency DAG Scheduler [deep mode]
+Scapolite v0.3.3 - EVM Dependency DAG Scheduler [deep mode]
 Scheduled 25 transactions (2079665 gas) into 9 parallel waves in 157µs
 --------------------------------------------------------------------------------
 Max Concurrency:      7 concurrent tx/wave
