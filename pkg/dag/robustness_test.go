@@ -319,3 +319,26 @@ func TestLargePoolsFinish(t *testing.T) {
 		t.Errorf("took %s", d)
 	}
 }
+
+// An unknown call may spend the balance of its contract, and a transfer to a contract
+// runs its receive function.
+func TestUnknownCallIsOrderedAgainstTransfersToItsContract(t *testing.T) {
+	call := `"to":"` + addrC + `","data":"0xdeadbeef"`
+	for _, transfer := range []string{
+		`"to":"` + addrC + `","value":"0x5"`,
+		`"to":"` + addrC + `"`,
+		`"to":"` + addrC + `","value":"0x5","read_slots":{"` + token + `":["0x1"]}`,
+	} {
+		for _, pair := range [][2]string{{call, transfer}, {transfer, call}} {
+			pool := `[{"hash":"0x1","from":"` + addrA + `",` + pair[0] + `},{"hash":"0x2","from":"` + addrB + `",` + pair[1] + `}]`
+			if at := waveIndex(t, "deep", pool); at["0x1"] >= at["0x2"] {
+				t.Errorf("%s then %s: waves %v", pair[0], pair[1], at)
+			}
+		}
+	}
+	// A footprint without the contract stays complete, and plain transfers stay parallel.
+	apart := `[{"hash":"0x1","from":"` + addrA + `",` + call + `},{"hash":"0x2","from":"` + addrB + `","to":"` + addrC + `","read_slots":{"` + token + `":["0x1"]}}]`
+	if at := waveIndex(t, "deep", apart); at["0x2"] != 0 {
+		t.Errorf("call with its own footprint: waves %v", at)
+	}
+}

@@ -442,6 +442,12 @@ func (s *Scheduler) buildDeepSlotConflictsLocked(report *ConflictReport) {
 					}
 				}
 			}
+			// So does sending ETH to the contract or calling it without a footprint.
+			to := evm.NormalizeAddress(tx.To)
+			hasValue := tx.Value != nil && tx.Value.Sign() > 0
+			if _, ok := opaque[to]; ok && (hasValue || len(tx.ReadSlots)+len(tx.WriteSlots)+len(tx.AccessList) == 0) {
+				touched[to] = struct{}{}
+			}
 			for addr := range touched {
 				readSet[evm.OpaqueKey(addr)] = struct{}{}
 			}

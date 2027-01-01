@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exhausted memory: 2,000 swaps on one router from 100 senders took 5 GB and gave a 599 MB report, and 3,000 swaps
   from 300 senders ended out of memory at a 9 GB limit. There is now one alert for a front-run and a back-run on a
   slot. The same 2,000 swaps take 62 MB and give a 7.5 MB report; 20,000 swaps from 2,000 senders finish in 2 s.
+- An ETH transfer to a contract could run in the same wave as an unknown call to that contract, which may spend the
+  contract's balance. The two are now ordered, as the README says of every access.
 
 ### Added
 - Sandwich alerts have `victims`, `victim_count` and `sandwich_count`, and the description says when an alert covers
