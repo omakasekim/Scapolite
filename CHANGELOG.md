@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slot. The same 2,000 swaps take 62 MB and give a 7.5 MB report; 20,000 swaps from 2,000 senders finish in 2 s.
 - An ETH transfer to a contract could run in the same wave as an unknown call to that contract, which may spend the
   contract's balance. The two are now ordered, as the README says of every access.
+- An empty or `null` `gasPrice` or `maxPriorityFeePerGas` hid the fee given under another accepted name.
 
 ### Added
 - Sandwich alerts have `victims`, `victim_count` and `sandwich_count`, and the description says when an alert covers

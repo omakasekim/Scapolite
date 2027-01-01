@@ -101,7 +101,7 @@ func IngestEVMMempoolJSON(r io.Reader) ([]*evm.Transaction, error) {
 		}
 
 		gpRaw := raw.GasPrice
-		if len(gpRaw) == 0 {
+		if isAbsent(gpRaw) {
 			gpRaw = raw.GasPriceSnake
 		}
 		// The sender of an EIP-1559 transaction must hold the maximum fee.
@@ -117,7 +117,7 @@ func IngestEVMMempoolJSON(r io.Reader) ([]*evm.Transaction, error) {
 		}
 
 		mpRaw := raw.MaxPriority
-		if len(mpRaw) == 0 {
+		if isAbsent(mpRaw) {
 			mpRaw = raw.MaxPrioritySnake
 		}
 		mp, err := parseNonNegativeBigIntFlex(mpRaw)
@@ -519,7 +519,7 @@ func WriteFileAtomic(path string, write func(io.Writer) error) error {
 }
 
 func isAbsent(raw json.RawMessage) bool {
-	return len(raw) == 0 || string(raw) == "null"
+	return len(raw) == 0 || string(raw) == "null" || string(raw) == `""`
 }
 
 // parseBigIntFlex parses an integer of at most 256 bits, the EVM word size.

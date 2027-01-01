@@ -342,3 +342,22 @@ func TestUnknownCallIsOrderedAgainstTransfersToItsContract(t *testing.T) {
 		t.Errorf("call with its own footprint: waves %v", at)
 	}
 }
+
+// The fee is found under any of its names when another one is empty.
+func TestFeeIsReadWhenAnotherNameIsEmpty(t *testing.T) {
+	for _, empty := range []string{`null`, `""`} {
+		for _, fee := range []string{
+			`"gasPrice":` + empty + `,"gas_price":"0x7"`,
+			`"gasPrice":` + empty + `,"maxFeePerGas":"0x7"`,
+			`"gasPrice":` + empty + `,"maxFeePerGas":` + empty + `,"max_fee_per_gas":"0x7"`,
+		} {
+			txs, err := IngestEVMMempoolJSON(strings.NewReader(`[{"from":"0xa","to":"0xb",` + fee + `,"maxPriorityFeePerGas":` + empty + `,"max_priority_fee_per_gas":3}]`))
+			if err != nil {
+				t.Fatalf("%s: %v", fee, err)
+			}
+			if gp, mp := txs[0].GasPrice, txs[0].MaxPriority; gp == nil || gp.Int64() != 7 || mp == nil || mp.Int64() != 3 {
+				t.Errorf("%s: gas price %v, priority fee %v", fee, gp, mp)
+			}
+		}
+	}
+}
