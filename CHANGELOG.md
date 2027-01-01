@@ -5,9 +5,10 @@ All notable changes to Scapolite will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.2] - 2027-01-02
 
 ### Fixed
+- `scapolite -version` and the reports said 0.3.0 in the 0.3.1 release.
 - A transaction with `"data": null`, `""` or `"0x"` and its calldata in `input` was read as a plain transfer, so calls
   that conflict could run in the same wave. `input` is now read whenever `data` is empty.
 
