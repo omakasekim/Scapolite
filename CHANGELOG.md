@@ -5,6 +5,19 @@ All notable changes to Scapolite will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Sandwich detection made one alert for every combination of an earlier transaction and a victim, so a busy pool
+  exhausted memory: 2,000 swaps on one router from 100 senders took 5 GB and gave a 599 MB report, and 3,000 swaps
+  from 300 senders ended out of memory at a 9 GB limit. There is now one alert for a front-run and a back-run on a
+  slot. The same 2,000 swaps take 62 MB and give a 7.5 MB report; 20,000 swaps from 2,000 senders finish in 2 s.
+
+### Added
+- Sandwich alerts have `victims`, `victim_count` and `sandwich_count`, and the description says when an alert covers
+  more than one victim or earlier front-runs of the same sender. `tx_hashes` still holds one front-run, victim and
+  back-run.
+
 ## [0.3.2] - 2027-01-02
 
 ### Fixed

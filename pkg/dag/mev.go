@@ -20,12 +20,20 @@ const (
 )
 
 // MEVAlert encapsulates details of a detected adversarial ordering or hotspot pattern.
+//
+// A sandwich alert covers all victims between a front-run and a back-run on one slot.
+// TxHashes holds the front-run, the first victim and the back-run. Victims lists up to 16
+// victims, and more where no other alert names them, so every sandwiched transaction is
+// named at least once. VictimCount and SandwichCount are exact.
 type MEVAlert struct {
 	Type          MEVThreatType `json:"type"`
 	Severity      string        `json:"severity"` // "HIGH", "MEDIUM", "LOW"
 	TxHashes      []string      `json:"tx_hashes"`
 	ConflictedKey string        `json:"conflicted_key"`
 	Description   string        `json:"description"`
+	Victims       []string      `json:"victims,omitempty"`        // sandwich: hashes of the victims, in pool order
+	VictimCount   int           `json:"victim_count,omitempty"`   // sandwich: all victims, listed or not
+	SandwichCount int           `json:"sandwich_count,omitempty"` // sandwich: pairs of a victim and a front-run on the slot, the sender's earlier ones included
 }
 
 // MEVDetector inspects a ConflictDAG and transaction fee gradients for MEV heuristics.
@@ -76,59 +84,11 @@ func (md *MEVDetector) DetectThreats() []MEVAlert {
 	}
 	sort.Strings(keys)
 
-	var alerts []MEVAlert
-	sandwichPairs := make(map[string]struct{})
-
 	// 1. Sandwich Attack Detection:
 	// Pattern: TxA (Attacker frontrun) -> TxB (Victim) -> TxC (Attacker backrun)
 	// on the same written contract/AMM slot with TxA.tip >= TxB.tip.
-	seenSandwich := make(map[string]struct{})
-	for _, key := range keys {
-		writers := slotWriters[key]
-		if len(writers) < 3 {
-			continue
-		}
-		// A pool can have thousands of writers, so look up the positions of each
-		// sender instead of scanning for the back-run of every pair.
-		positions := make(map[string][]int)
-		for i, tx := range writers {
-			positions[tx.From] = append(positions[tx.From], i)
-		}
-		for i := 0; i < len(writers)-2; i++ {
-			txA := writers[i]
-			own := positions[txA.From]
-			last := own[len(own)-1]
-			tipA := txA.EffectiveGasTip()
-			for j := i + 1; j < last; j++ {
-				txB := writers[j]
-				if txA.From == txB.From {
-					continue
-				}
-				tipB := txB.EffectiveGasTip()
-				if tipA.Cmp(tipB) < 0 {
-					continue
-				}
-
-				// Closest back-run leg after the victim; last > j, so there is one.
-				txC := writers[own[sort.SearchInts(own, j+1)]]
-				sig := txA.Hash + "|" + txB.Hash + "|" + txC.Hash
-				if _, dup := seenSandwich[sig]; dup {
-					continue
-				}
-				seenSandwich[sig] = struct{}{}
-				sandwichPairs[txB.Hash+"|"+txC.Hash] = struct{}{}
-
-				alerts = append(alerts, MEVAlert{
-					Type:          MEVSandwich,
-					Severity:      "HIGH",
-					TxHashes:      []string{txA.Hash, txB.Hash, txC.Hash},
-					ConflictedKey: key,
-					Description: fmt.Sprintf("Sandwich attack detected on %s: attacker (%s) front-ran victim (%s) with tip %s vs %s, then back-ran with %s",
-						key, shortAddr(txA.From), shortAddr(txB.From), tipA.String(), tipB.String(), shortHash(txC.Hash)),
-				})
-			}
-		}
-	}
+	sandwiches := newSandwichScan(md.DAG, keys, slotWriters)
+	alerts := sandwiches.run()
 
 	// 2. Frontrunning / Priority Gas Auction (PGA) Detection:
 	// Direct consecutive distinct-sender writers on the same state slot where the
@@ -193,7 +153,7 @@ func (md *MEVDetector) DetectThreats() []MEVAlert {
 				continue
 			}
 			pairKey := txA.Hash + "|" + txB.Hash
-			if _, inSandwich := sandwichPairs[pairKey]; inSandwich {
+			if sandwiches.isVictimAndBackrun(txA, txB) {
 				continue
 			}
 			if _, dup := seenBackrun[pairKey]; dup {
@@ -254,8 +214,10 @@ func (md *MEVDetector) DetectThreats() []MEVAlert {
 		if alerts[i].ConflictedKey != alerts[j].ConflictedKey {
 			return alerts[i].ConflictedKey < alerts[j].ConflictedKey
 		}
-		if len(alerts[i].TxHashes) > 0 && len(alerts[j].TxHashes) > 0 {
-			return alerts[i].TxHashes[0] < alerts[j].TxHashes[0]
+		for k := 0; k < len(alerts[i].TxHashes) && k < len(alerts[j].TxHashes); k++ {
+			if a, b := alerts[i].TxHashes[k], alerts[j].TxHashes[k]; a != b {
+				return a < b
+			}
 		}
 		return len(alerts[i].TxHashes) < len(alerts[j].TxHashes)
 	})

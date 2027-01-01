@@ -183,6 +183,8 @@ scapolite -bench 100,500,1000,5000 -json
 
 Deep mode builds the conflict DAG over storage slots, balances, nonces and contract creation keys. It reports parallel waves, the gas-weighted critical path, speedup and efficiency for the configured worker count, and MEV alerts covering sandwiches, priority-fee frontrunning and contention hotspots.
 
+A sandwich alert covers all victims between one front-run and one back-run. `tx_hashes` holds the front-run, the first victim and the back-run, `victim_count` the number of victims, and `sandwich_count` the pairs of a victim and a front-run on that slot, including earlier transactions of the same sender. `victims` lists up to 16 victims per alert, and more where no other alert names them: every sandwiched transaction is named at least once. When `victim_count` is larger than the list, the hotspot alert of the same slot has all its writers.
+
 ## License
 
 Copyright (c) 2026 Jeong Hoon Kim (Aether Systems & Research Lab). All rights reserved.  
