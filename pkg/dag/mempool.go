@@ -139,11 +139,10 @@ func IngestEVMMempoolJSON(r io.Reader) ([]*evm.Transaction, error) {
 			}
 		}
 
-		dataRaw := raw.Data
-		if len(dataRaw) == 0 {
-			dataRaw = raw.Input
+		dataBytes, err := parseHexBytesFlex(raw.Data)
+		if err == nil && len(dataBytes) == 0 {
+			dataBytes, err = parseHexBytesFlex(raw.Input)
 		}
-		dataBytes, err := parseHexBytesFlex(dataRaw)
 		if err != nil {
 			return nil, fmt.Errorf("tx[%d] invalid data: %w", i, err)
 		}

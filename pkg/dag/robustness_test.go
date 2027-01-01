@@ -275,6 +275,24 @@ func TestSimulationMatchesTheDirectRule(t *testing.T) {
 	}
 }
 
+// Some nodes and signers write both fields and leave "data" empty.
+func TestInputIsReadWhenDataIsEmpty(t *testing.T) {
+	for _, data := range []string{`null`, `""`, `"0x"`} {
+		pool := fmt.Sprintf(`[
+			{"hash":"0x1","from":"%[1]s","to":"%[3]s","nonce":0,"data":%[4]s,"input":"0x12345678"},
+			{"hash":"0x2","from":"%[2]s","to":"%[3]s","nonce":0,"data":%[4]s,"input":"0x12345678"}]`,
+			addrA, addrB, addrC, data)
+		txs, err := IngestEVMMempoolJSON(strings.NewReader(pool))
+		if err != nil {
+			t.Fatalf("data %s: %v", data, err)
+		}
+		waves, err := NewConflictDAG(txs).PartitionWaves()
+		if err != nil || len(waves) != 2 {
+			t.Errorf("data %s: two unknown calls to one contract got %d waves, %v", data, len(waves), err)
+		}
+	}
+}
+
 func TestLargePoolsFinish(t *testing.T) {
 	start := time.Now()
 	// Every sender once on one pool, with falling tips: no sandwich, many pairs.
